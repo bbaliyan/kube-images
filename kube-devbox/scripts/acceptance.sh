@@ -68,9 +68,9 @@ need_tool ssh
 need_tool grep
 need_tool sed
 if command -v timeout > /dev/null; then
-  TIMEOUT_CMD=timeout
+  TIMEOUT_CMD="timeout"
 elif command -v gtimeout > /dev/null; then
-  TIMEOUT_CMD=gtimeout
+  TIMEOUT_CMD="gtimeout"
 else
   die "missing tool: timeout (on macOS: brew install coreutils)"
 fi
