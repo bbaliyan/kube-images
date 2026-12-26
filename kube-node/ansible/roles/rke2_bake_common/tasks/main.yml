@@ -283,3 +283,22 @@
   delay: 15
   until: rke2_packages is succeeded
   when: bake_install_rke2
+
+# The kubelet reads Localhost seccomp profiles from this directory. A pod that
+# names a file that is not on its node does not start.
+- name: seccomp | create the kubelet profile directory
+  ansible.builtin.file:
+    path: /var/lib/kubelet/seccomp
+    state: directory
+    mode: "0755"
+    owner: root
+    group: root
+
+# An unknown architecture fails the bake here.
+- name: seccomp | install the profile that also permits unshare
+  ansible.builtin.copy:
+    src: "default-unshare.{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}.json"
+    dest: /var/lib/kubelet/seccomp/default-unshare.json
+    mode: "0644"
+    owner: root
+    group: root

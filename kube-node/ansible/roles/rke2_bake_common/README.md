@@ -50,3 +50,42 @@ Warning: set this only after the node image holds the module. If the type is not
 The role creates `/var/lib/ate` and labels it `container_file_t:s0` with `semanage fcontext`, so `restorecon` keeps the label. Workloads select the stock `container_engine_t` type, so no policy module is needed.
 
 `make test-selinux-integration` applies the same `semanage` command in an AlmaLinux 10 container and verifies that `/var/lib/ate/x` resolves to `container_file_t:s0`.
+
+## The seccomp profile for `unshare`
+
+The role installs `/var/lib/kubelet/seccomp/default-unshare.json` on each node. It is for a pod that builds a sandbox of its own.
+
+### How a pod names it
+
+```yaml
+securityContext:
+  seccompProfile:
+    type: Localhost
+    localhostProfile: default-unshare.json
+```
+
+A node without the file cannot start such a pod. Build and roll out the image first.
+
+### What it permits
+
+It is the default profile of containerd plus one call: `unshare`, with any flags. The default refuses `unshare` to a pod that does not hold `CAP_SYS_ADMIN`.
+
+With `unshare`, a process without privileges can make a user namespace. In that namespace it holds every capability. It can then make other namespaces, for example a network namespace. This exposes more kernel code to the pod. Use the profile only for pods that need it. Code that you do not trust must not keep `unshare`: refuse it in the sandbox.
+
+The profile does not add `clone` with namespace flags, `clone3` or `setns`. They stay as in the default for a pod with no added capability.
+
+The profile is a fixed file. It does not follow the capabilities of a pod. A pod that names it loses the calls that the default adds for a capability, for example `chroot` for `CAP_SYS_CHROOT`.
+
+### SELinux and sysctls
+
+The role adds no SELinux rule and no sysctl for this. On AlmaLinux 10, the policy permits `container_t` to create a user namespace and to set up its network. The sysctl `user.max_user_namespaces` is not zero by default.
+
+### Keep it current
+
+containerd builds its default profile in Go and ships no file. `kube-node/tests/seccomp` pins a containerd version and compares each file with that default. It fails on any difference other than `unshare`.
+
+The containerd version of a node comes from the RKE2 version of the build. It can differ from the pinned one. The profile then still works, but it can permit or refuse a call that the default of that node does not.
+
+1. Run `make test-seccomp` on amd64 and on arm64, with Go installed.
+2. If it fails after a containerd update, run `make update-seccomp` on both architectures.
+3. Review the change to the two files.
