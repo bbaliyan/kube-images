@@ -47,6 +47,10 @@ the `kube-image` tag on Proxmox templates and AMIs). The tag is an image
 identifier, not the repo name. Do not rename it: the prune scripts and
 existing images depend on it.
 
+The image also holds the seccomp profile `default-unshare.json`, for a pod
+that builds a sandbox of its own. See the
+[role README](kube-node/ansible/roles/rke2_bake_common/README.md#the-seccomp-profile-for-unshare).
+
 ## Providers
 
 The node image has a Proxmox build and an AWS build. See `kube-node/packer/proxmox/README.md` and `kube-node/packer/aws/README.md`.

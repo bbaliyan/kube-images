@@ -18,7 +18,7 @@ export REQUIRE_SIGNOFF := 0
 
 .PHONY: test-commit test-fast hooks fmt lint-scripts lint-yaml lint-ansible \
 	lint-pipelines validate validate-devbox test-devbox test-devbox-container test-prune \
-	test-selinux-integration secrets commit-messages
+	test-selinux-integration test-seccomp update-seccomp secrets commit-messages
 
 test-commit: test-fast lint-scripts lint-yaml lint-ansible lint-pipelines validate test-devbox test-prune commit-messages
 
@@ -65,6 +65,14 @@ validate-devbox:
 	rm -f /tmp/validate-devbox-key /tmp/validate-devbox-key.pub
 	ssh-keygen -q -t ed25519 -N '' -f /tmp/validate-devbox-key
 	cd kube-devbox/packer/proxmox && packer init . && packer validate -var-file=$(CURDIR)/kube-devbox/tests/proxmox.pkrvars.hcl -var ssh_private_key_file=/tmp/validate-devbox-key .
+
+# Needs Go, which kube-devenv does not hold, so it is not part of test-commit.
+# Each run covers the architecture of its host.
+test-seccomp:
+	cd kube-node/tests/seccomp && go vet ./... && test -z "$$(gofmt -l .)" && go test -count=1 ./...
+
+update-seccomp:
+	cd kube-node/tests/seccomp && go test -count=1 ./... -update
 
 # Needs a Docker daemon. Run it on a host with Docker.
 test-selinux-integration:

@@ -9,6 +9,7 @@
     "github-actions",
     "gitlabci",
     "devcontainer",
+    "gomod",
     "custom.regex"
   ]
 }
