@@ -3,5 +3,4 @@
 
 proxmox_node        = "pve"
 seed_template_vm_id = 9000
-disk_datastore_id   = "local-zfs"
 network_bridge      = "vmbr0"

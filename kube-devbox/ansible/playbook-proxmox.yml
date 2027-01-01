@@ -4,5 +4,12 @@
   hosts: all
   gather_facts: true
   become: true
+  pre_tasks:
+    - name: inputs | require the system disk of the seed as the only disk
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['devices'] | select('match', '^(sd|vd|nvme)') | length == 1
+        fail_msg: The template must have one disk, but the build VM has {{ ansible_facts['devices'] | select('match', '^(sd|vd|nvme)') | sort | join(', ') }}.
+      tags: [always]
   roles:
     - devbox_common
