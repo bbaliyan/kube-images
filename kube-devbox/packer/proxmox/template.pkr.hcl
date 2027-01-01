@@ -40,14 +40,7 @@ source "proxmox-clone" "devbox" {
   # Must match the seed template controller. io_thread is valid only under virtio-scsi-single.
   scsi_controller = "virtio-scsi-single"
 
-  disks {
-    disk_size    = var.build_disk_size
-    storage_pool = var.disk_datastore_id
-    type         = "scsi"
-    io_thread    = true
-    discard      = true
-    ssd          = true
-  }
+  # No disks block: the plugin would add that disk to the system disk of the seed, not replace it.
 
   network_adapters {
     bridge = var.network_bridge

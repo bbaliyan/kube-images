@@ -67,8 +67,7 @@ directory, not the repo root.
 
 ```bash
 cp proxmox.auto.pkrvars.hcl.example proxmox.auto.pkrvars.hcl
-# edit proxmox.auto.pkrvars.hcl: proxmox_node, seed_template_vm_id,
-# disk_datastore_id
+# edit proxmox.auto.pkrvars.hcl: proxmox_node, seed_template_vm_id
 packer init .
 ./build.sh .
 ```
@@ -88,6 +87,9 @@ packer init .
 
 Building outside the devcontainer or without `build.sh`? Set `k8s_version`
 on the command line with `-var`.
+
+The template has one disk: the system disk of the seed, 10 GB by default, on the storage of the seed. To change either, change the seed. The unit that creates a VM sets the final size. The build stops if the VM has another disk. If your
+`proxmox.auto.pkrvars.hcl` still sets `disk_datastore_id`, delete that line. It only applied to an extra, unused disk.
 
 ## What the image holds
 

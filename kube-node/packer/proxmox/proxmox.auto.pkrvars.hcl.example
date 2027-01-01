@@ -11,5 +11,4 @@
 
 proxmox_node                     = "pve"
 seed_template_vm_id              = 9000
-disk_datastore_id                = "local-zfs"
 proxmox_insecure_skip_tls_verify = true

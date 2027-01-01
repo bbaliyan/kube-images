@@ -67,14 +67,7 @@ source "proxmox-clone" "rke2" {
   # virtio-scsi-single.
   scsi_controller = "virtio-scsi-single"
 
-  disks {
-    disk_size    = "20G"
-    storage_pool = var.disk_datastore_id
-    type         = "scsi"
-    io_thread    = true
-    discard      = true
-    ssd          = true
-  }
+  # No disks block: the plugin would add that disk to the system disk of the seed, not replace it.
 
   network_adapters {
     bridge = "vmbr0"

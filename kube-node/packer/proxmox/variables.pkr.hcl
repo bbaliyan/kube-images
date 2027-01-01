@@ -26,11 +26,6 @@ variable "seed_template_vm_id" {
   description = "VM ID of the one-time seed AlmaLinux 10 template this build clones from. See README.md."
 }
 
-variable "disk_datastore_id" {
-  type        = string
-  description = "Proxmox storage ID for the cloned VM's disk, e.g. local-zfs."
-}
-
 variable "proxmox_insecure_skip_tls_verify" {
   type        = bool
   default     = true

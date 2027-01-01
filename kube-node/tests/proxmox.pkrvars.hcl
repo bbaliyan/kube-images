@@ -3,5 +3,4 @@ proxmox_api_token_id     = "ci@pve!validate"
 proxmox_api_token_secret = "not-a-real-secret"
 proxmox_node             = "pve"
 seed_template_vm_id      = 9000
-disk_datastore_id        = "local"
 k8s_version              = "v1.0.0+rke2r1"

@@ -26,11 +26,6 @@ variable "seed_template_vm_id" {
   description = "VM ID of the stock AlmaLinux 10 seed template this build clones from. The kube-node image uses the same seed."
 }
 
-variable "disk_datastore_id" {
-  type        = string
-  description = "Proxmox storage ID for the cloned VM disk."
-}
-
 variable "network_bridge" {
   type        = string
   description = "Bridge the build VM attaches to. The build VM must reach the template VM's address."
@@ -46,12 +41,6 @@ variable "cpu_type" {
   type        = string
   default     = "host"
   description = "QEMU CPU model for the build VM. See kube-node/packer/proxmox/template.pkr.hcl for why AlmaLinux 10 needs 'host'."
-}
-
-variable "build_disk_size" {
-  type        = string
-  default     = "20G"
-  description = "Disk size of the template. The OpenTofu unit that creates the dev box resizes the disk at clone time."
 }
 
 variable "ssh_username" {

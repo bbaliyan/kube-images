@@ -39,11 +39,13 @@ INV
 cd /ansible
 ansible-playbook -i inventory playbook-proxmox.yml -l localhost \
   -e devbox_manage_services=false \
+  -e devbox_require_one_disk=false \
   -e devbox_pull_devenv_image=false \
   -e devbox_clean_for_template=false
 # Second run: the role must not change anything.
 ansible-playbook -i inventory playbook-proxmox.yml -l localhost \
   -e devbox_manage_services=false \
+  -e devbox_require_one_disk=false \
   -e devbox_pull_devenv_image=false \
   -e devbox_clean_for_template=false | tee /tmp/second-run.log
 grep -qE 'changed=0 ' /tmp/second-run.log || { echo "FAIL: second run changed something"; exit 1; }
@@ -89,6 +91,7 @@ mkdir -p /home/almalinux/.ssh /root/.ssh /var/lib/tailscale
 touch /home/almalinux/.ssh/authorized_keys /root/.ssh/authorized_keys /home/almalinux/.bash_history /root/.bash_history /var/lib/tailscale/tailscaled.state
 ansible-playbook -i inventory playbook-proxmox.yml -l localhost \
   -e devbox_manage_services=false \
+  -e devbox_require_one_disk=false \
   -e devbox_pull_devenv_image=false \
   -e devbox_clean_for_template=true >/dev/null
 check "cleanup: SSH host keys removed" "! ls /etc/ssh/ssh_host_*"
