@@ -70,7 +70,7 @@ source "proxmox-clone" "rke2" {
   # No disks block: the plugin would add that disk to the system disk of the seed, not replace it.
 
   network_adapters {
-    bridge = "vmbr0"
+    bridge = var.network_bridge
     model  = "virtio"
   }
 
