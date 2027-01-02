@@ -8,6 +8,38 @@
       "command": "kube-proxmox-login",
       "presentation": { "reveal": "always", "panel": "dedicated" },
       "problemMatcher": []
+    },
+    {
+      "label": "$(add) Node image: Add Server",
+      "detail": "Make the private folder and server.env for one Proxmox server.",
+      "type": "shell",
+      "command": "bash kube-node/packer/proxmox/image.sh add",
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "$(key) Node image: Log In",
+      "detail": "Get an 8 hour token for one server. Asks for the root password of that server.",
+      "type": "shell",
+      "command": "bash kube-node/packer/proxmox/image.sh login",
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "$(checklist) Node image: Check Server",
+      "detail": "Read only. Name each thing that the server or this container lacks.",
+      "type": "shell",
+      "command": "bash kube-node/packer/proxmox/image.sh check",
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "$(package) Node image: Build",
+      "detail": "Check, make the seed template if there is none, build the node image.",
+      "type": "shell",
+      "command": "bash kube-node/packer/proxmox/image.sh build",
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true },
+      "problemMatcher": []
     }
   ]
 }

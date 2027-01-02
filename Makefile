@@ -17,10 +17,10 @@ BASE_REF  ?= $(shell git rev-parse --verify --quiet origin/main)
 export REQUIRE_SIGNOFF := 0
 
 .PHONY: test-commit test-fast hooks fmt lint-scripts lint-yaml lint-ansible \
-	lint-pipelines validate validate-devbox test-devbox test-devbox-container test-prune \
+	lint-pipelines validate validate-devbox test-devbox test-devbox-container test-prune test-image \
 	test-selinux-integration test-seccomp update-seccomp secrets commit-messages
 
-test-commit: test-fast lint-scripts lint-yaml lint-ansible lint-pipelines validate test-devbox test-prune commit-messages
+test-commit: test-fast lint-scripts lint-yaml lint-ansible lint-pipelines validate test-devbox test-prune test-image commit-messages
 
 test-fast: fmt secrets
 
@@ -81,6 +81,10 @@ test-selinux-integration:
 # The prune scripts, against stand-in aws and curl commands.
 test-prune:
 	bash kube-node/tests/prune-images.sh
+
+# image.sh against stand-in curl, tofu, packer, ssh and login commands.
+test-image:
+	bash kube-node/tests/image.sh
 
 # Role checks and acceptance script tests that need no Docker daemon. The container test skips itself where
 # there is none (inside kube-devenv), so run test-devbox-container on a Docker host.

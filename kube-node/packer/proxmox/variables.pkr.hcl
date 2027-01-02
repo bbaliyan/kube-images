@@ -38,6 +38,12 @@ variable "cpu_type" {
   description = "QEMU CPU model for the build/clone VM. See template.pkr.hcl for why this defaults to 'host' rather than a named model."
 }
 
+variable "network_bridge" {
+  type        = string
+  default     = "vmbr0"
+  description = "Proxmox network bridge for the NIC of the build VM and the template."
+}
+
 variable "ssh_username" {
   type        = string
   default     = "almalinux"
