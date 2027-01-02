@@ -45,6 +45,13 @@ FILE_STORAGE=local \
 bash -euo pipefail <<'BLOCK'
 case "$TOFU_KEY" in ssh-*) ;; *) echo "Set TOFU_KEY to the public key line." >&2; exit 1 ;; esac
 
+setting() {
+  pvesh get "/storage/$1" --output-format json |
+    python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$2"
+}
+path=$(setting "$FILE_STORAGE" path)
+[ -n "$path" ] || { echo "FILE_STORAGE must be a directory storage." >&2; exit 1; }
+
 # The OS user that uploads the snippet, with its key.
 id tofu >/dev/null 2>&1 || useradd -m -s /bin/bash tofu
 home=$(getent passwd tofu | cut -d: -f6)
@@ -59,7 +66,7 @@ chown -R tofu:tofu "$home/.ssh"
 privs="Datastore.Allocate Datastore.AllocateSpace Datastore.AllocateTemplate Datastore.Audit
 SDN.Use Sys.Audit Sys.Modify VM.Allocate VM.Audit VM.Clone VM.Config.CDROM VM.Config.CPU
 VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network
-VM.Config.Options VM.Console VM.GuestAgent.Audit VM.GuestAgent.Unrestricted VM.PowerMgmt Pool.Allocate"
+VM.Config.Options VM.Console VM.GuestAgent.Audit VM.GuestAgent.Unrestricted VM.PowerMgmt"
 privs=$(echo $privs)
 pveum user list --output-format json | grep '"tofu@pam"' >/dev/null || pveum user add tofu@pam --comment "OpenTofu provider"
 if pveum role list --output-format json | grep '"KubeCompute"' >/dev/null; then
@@ -70,10 +77,6 @@ fi
 pveum acl modify / --users tofu@pam --roles KubeCompute
 
 # Add content types to a storage. The types that it has stay.
-setting() {
-  pvesh get "/storage/$1" --output-format json |
-    python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$2"
-}
 add_content() {
   local have
   have=$(setting "$1" content)
@@ -83,7 +86,7 @@ add_content "$DISK_STORAGE" images
 add_content "$FILE_STORAGE" import snippets
 
 # The folder for the snippet. Proxmox removes an empty one, so it gets a file.
-folder="$(setting "$FILE_STORAGE" path)/snippets"
+folder="$path/snippets"
 mkdir -p "$folder"
 chown tofu "$folder"
 touch "$folder/.keep"

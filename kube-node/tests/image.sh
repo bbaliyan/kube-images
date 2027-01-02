@@ -140,12 +140,24 @@ echo "ssh $*" >>"$WORK/calls.log"
 case "$*" in
   *"test -w"*)
     cat >"$WORK/ssh-stdin"
-    [ ! -f "$WORK/not-writable" ] || exit 3
+    folder="$WORK"
+    [ ! -f "$WORK/not-writable" ] || folder="$WORK/no-such-folder"
+    [ -n "$(cat "$WORK/ssh-stdin")" ] || folder=""
+    PATH="$WORK/remote-bin:$PATH" bash -c "${!#}" <<<"$folder"
+    exit $?
     ;;
 esac
 # The real login script runs "bash -s" on the server and reads the secret.
 case "$*" in *"bash -s") cat >/dev/null; echo real-login-secret ;; esac
 EOF
+
+# sudo on the server
+mkdir "$WORK/remote-bin"
+cat >"$WORK/remote-bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = "-n pvesm apiinfo" ] && [ -f "$WORK/sudo-works" ]
+EOF
+chmod +x "$WORK/remote-bin/sudo"
 
 cat >"$BIN/kube-proxmox-login" <<'EOF'
 #!/usr/bin/env bash
@@ -436,11 +448,21 @@ api alpha.example.com nodes 200 '<html>'
 not_checked "a node list that is not JSON" "the node name (HTTP 200, not JSON)"
 touch "$WORK/not-writable"
 broken "snippets not writable" "cannot write /srv/it's files/snippets"
-rm "$WORK/not-writable"
+touch "$WORK/sudo-works"
+run check alpha
+expect "check, snippets by sudo: passes" test "$code" -eq 0
+rm "$WORK/not-writable" "$WORK/sudo-works"
 api alpha.example.com storage-files 403 '{"data":null}'
 not_checked "storage path not readable" "that tofu can write the snippets folder"
 api alpha.example.com qemu 200 '{"data":[]}'
-not_checked "an empty VM list" "whether the node has a seed template"
+run check alpha
+expect "check, an empty VM list with the rights: everything is checked" mentions "No problem found."
+api alpha.example.com qemu 200 '{"data":[]}'
+api alpha.example.com permissions 403 '{"data":null}'
+not_checked "an empty VM list without confirmed rights" "the rights of the token"
+api alpha.example.com qemu 200 '{"data":[]}'
+api alpha.example.com permissions 403 '{"data":null}'
+not_checked "an empty VM list, no rights: the seed" "whether the node has a seed template"
 for tags in 'a;seed-template' 'a, seed-template' 'seed-template other'; do
   api alpha.example.com qemu 200 "{\"data\":[{\"vmid\":77,\"tags\":\"$tags\"}]}"
   broken "seed tags '$tags'" "already has a seed template (VM 77)"
@@ -616,14 +638,19 @@ broken "the seed is gone" "no such VM. If the seed was deleted"
 api alpha.example.com config-201 500 '{"data":null}'
 api alpha.example.com qemu 200 '{"data":[{"vmid":201,"tags":"seed-template"}]}'
 not_checked "HTTP 500 but the VM is listed" "seed template VM 201"
-for list in '200 {"data":[]}' '500 {"data":null}'; do
-  api alpha.example.com config-201 500 '{"data":null}'
-  api alpha.example.com qemu "${list%% *}" "${list#* }"
-  run check alpha
-  expect "check, HTTP 500 and list $list: not checked" mentions "NOT CHECKED: seed template VM 201"
-  expect "check, HTTP 500 and list $list: no advice to move the state" not_mentions "move "
-  healthy alpha.example.com
-done
+api alpha.example.com config-201 500 '{"data":null}'
+api alpha.example.com qemu 200 '{"data":[]}'
+broken "HTTP 500 and no VM at all" "no such VM"
+api alpha.example.com config-201 500 '{"data":null}'
+api alpha.example.com qemu 200 '{"data":[]}'
+api alpha.example.com permissions 403 '{"data":null}'
+not_checked "HTTP 500, no VM and no confirmed rights" "the rights of the token"
+api alpha.example.com config-201 500 '{"data":null}'
+api alpha.example.com qemu 500 '{"data":null}'
+run check alpha
+expect "check, HTTP 500 and no VM list: not checked" mentions "NOT CHECKED: seed template VM 201"
+expect "check, HTTP 500 and no VM list: no advice to move the state" not_mentions "move "
+healthy alpha.example.com
 api alpha.example.com config-201 500 '{"data":null}'
 api alpha.example.com permissions 403 '{"data":null}'
 run check alpha
@@ -734,7 +761,9 @@ EOF
 cat >"$WORK/pve-bin/pvesh" <<'EOF'
 #!/usr/bin/env bash
 name="${2#/storage/}"
-printf '{"content":"%s","path":"%s"}\n' "$(cat "$WORK/pve/content-$name")" "$WORK/pve/store-$name"
+path=",\"path\":\"$WORK/pve/store-$name\""
+[ "$name" != local-lvm ] || path="" # a block storage has no path
+printf '{"content":"%s"%s}\n' "$(cat "$WORK/pve/content-$name")" "$path"
 EOF
 cat >"$WORK/pve-bin/pvesm" <<'EOF'
 #!/usr/bin/env bash
@@ -757,6 +786,17 @@ expect "server block: grants the role" grep -q '^pveum acl modify / --users tofu
 expect "server block: keeps the content types" test "$(cat "$WORK/pve/content-local")" = backup,import,iso,snippets,vztmpl
 expect "server block: keeps images on the disk storage" test "$(cat "$WORK/pve/content-local-lvm")" = images,rootdir
 expect "server block: makes the snippets folder with a file" test -f "$WORK/pve/store-local/snippets/.keep"
+rm -rf "$WORK"/pve/{home,calls,user,pveuser,role,store-local}
+sed 's/^FILE_STORAGE=.*/FILE_STORAGE=local-lvm \\/' "$WORK/server-block.sh" >"$WORK/block-lvm.sh"
+out="$(PATH="$WORK/pve-bin:$REAL_PATH" bash "$WORK/block-lvm.sh" 2>&1)" && code=0 || code=$?
+expect "server block, FILE_STORAGE with no path: fails" test "$code" -ne 0
+expect "server block, FILE_STORAGE with no path: says why" mentions "FILE_STORAGE must be a directory storage."
+expect "server block, FILE_STORAGE with no path: changes no content type" \
+  test "$(cat "$WORK/pve/content-local-lvm")" = images,rootdir
+expect "server block, FILE_STORAGE with no path: changes nothing at all" test ! -e "$WORK/pve/calls"
+expect "server block, FILE_STORAGE with no path: makes no folder" test ! -e "$WORK/pve/home"
+expect "no right on pools is asked for" test -z "$(grep -h Pool.Allocate "$IMAGE" \
+  "$ROOT/kube-node/packer/proxmox/README.md" || true)"
 expect "image.sh asks for the rights that the block grants" test \
   "$(sed -n '/^PRIVILEGES="/,/"$/p' "$IMAGE" | sed 's/^PRIVILEGES=//' | tr -d '"\\' | xargs -n1 | sort)" = \
   "$(xargs -n1 <<<"$ALL_PRIVILEGES" | sort)"

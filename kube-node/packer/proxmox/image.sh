@@ -26,7 +26,7 @@ USAGE="Usage: $CMD <add|login|check|build> [server]"
 PRIVILEGES="Datastore.Allocate Datastore.AllocateSpace Datastore.AllocateTemplate Datastore.Audit \
 SDN.Use Sys.Audit Sys.Modify VM.Allocate VM.Audit VM.Clone VM.Config.CDROM VM.Config.CPU \
 VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network \
-VM.Config.Options VM.Console VM.GuestAgent.Audit VM.GuestAgent.Unrestricted VM.PowerMgmt Pool.Allocate"
+VM.Config.Options VM.Console VM.GuestAgent.Audit VM.GuestAgent.Unrestricted VM.PowerMgmt"
 
 server="" dir="" token="" seed_id="" seed_ids_in_state="" seed_error="" need_seed=false problems=0
 rights_ok=false snippets="" login_home="" vars_file="" not_checked=()
@@ -277,7 +277,7 @@ check_seed() {
       # HTTP 500 has many causes. Only the VM list can show that the VM is gone.
       api "/nodes/$node/qemu"
       if [ "$http" != 200 ] || [ "$rights_ok" != true ] ||
-        ! jq -e --arg id "$seed_id" '(.data | length) > 0 and all(.data[]; (.vmid | tostring) != $id)' <<<"$body" >/dev/null; then
+        ! jq -e --arg id "$seed_id" 'all(.data[]; (.vmid | tostring) != $id)' <<<"$body" >/dev/null; then
         unchecked "seed template VM $seed_id (the server answered HTTP 500 for it)"
       elif [ -n "${cfg[SEED_TEMPLATE_VM_ID]:-}" ]; then
         problem "Node '$node' has no VM $seed_id. Fix or remove SEED_TEMPLATE_VM_ID in server.env."
@@ -293,7 +293,8 @@ check_seed() {
 check_other_seed() {
   local node="${cfg[PROXMOX_NODE]}" other
   api "/nodes/$node/qemu"
-  if [ "$http" != 200 ] || jq -e '.data | length == 0' <<<"$body" >/dev/null; then
+  # With the rights confirmed, an empty list means that the node has no VM.
+  if [ "$http" != 200 ] || { [ "$rights_ok" != true ] && jq -e '.data | length == 0' <<<"$body" >/dev/null; }; then
     unchecked "whether the node has a seed template (HTTP $http, no VM shown)"
     return
   fi
@@ -376,9 +377,10 @@ check_keys() {
     problem "The SSH key $key for user ${cfg[PROXMOX_SSH_USER]} is missing. Put it there, or set PROXMOX_SSH_KEY_FILE."
     return
   fi
-  # The folder goes in on stdin, so the server's shell never parses it.
+  # The folder goes in on stdin, so the server's shell never parses it. A user
+  # with sudo for pvesm, as bpg/proxmox documents it, is fine too.
   ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-    -i "$key" "$target" 'IFS= read -r folder; [ -z "$folder" ] || test -w "$folder" || exit 3' \
+    -i "$key" "$target" 'IFS= read -r folder; [ -z "$folder" ] || test -w "$folder" || sudo -n pvesm apiinfo >/dev/null 2>&1 || exit 3' \
     <<<"$snippets" >/dev/null 2>&1 || rc=$?
   case "$rc" in
     0) [ -n "$snippets" ] || unchecked "that ${cfg[PROXMOX_SSH_USER]} can write the snippets folder (its path cannot be read)" ;;
