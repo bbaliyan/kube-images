@@ -12,18 +12,84 @@ only. The folder does not use the default login in `~/.kube-compute/proxmox`.
 
 ### What the server must have first
 
-- The user `tofu@pam` and the role `KubeCompute` for its API token. Make them
-  once, as the kube-compute docs describe.
+- Proxmox VE 9. Older versions lack the `VM.GuestAgent` rights.
+- Internet access for the server and for the build VM. The server downloads the
+  AlmaLinux image. The build VM downloads packages and RKE2.
 - The root password, for the login.
-- A storage that allows `images`, for the seed disk.
-- A storage that allows `import` and `snippets`, for the OS image.
 - A network bridge with DHCP, normally `vmbr0`. The dev container must reach
   the address that a VM gets on it.
-- SSH access for the user `tofu` with the public key of
-  `~/.ssh/id_ed25519_tofu`. This is only needed to make the seed.
 
-Your computer needs the key pair `~/.ssh/id_ed25519_kube_cluster` and
-`id_ed25519_kube_cluster.pub`.
+### Prepare your computer, once
+
+Make the two SSH key pairs, if they are not there:
+
+```bash
+[ -f ~/.ssh/id_ed25519_tofu ] || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_tofu -C pve-tofu-ops -N ""
+[ -f ~/.ssh/id_ed25519_kube_cluster ] || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_kube_cluster -C kube-cluster-access -N ""
+cat ~/.ssh/id_ed25519_tofu.pub
+```
+
+### Prepare the server, once
+
+Open a root shell on the Proxmox server. Paste this block. First change the
+first three lines: the line that `cat` printed above, and the two storage names
+(the same as `DISK_STORAGE` and `FILE_STORAGE` in `server.env`). `FILE_STORAGE`
+must be a directory storage. You can run the block again.
+
+The role gives wide rights on the whole server. Keep the token private.
+
+```bash
+TOFU_KEY='PASTE the line of id_ed25519_tofu.pub' \
+DISK_STORAGE=local-lvm \
+FILE_STORAGE=local \
+bash -euo pipefail <<'BLOCK'
+case "$TOFU_KEY" in ssh-*) ;; *) echo "Set TOFU_KEY to the public key line." >&2; exit 1 ;; esac
+
+# The OS user that uploads the snippet, with its key.
+id tofu >/dev/null 2>&1 || useradd -m -s /bin/bash tofu
+home=$(getent passwd tofu | cut -d: -f6)
+mkdir -p "$home/.ssh"
+touch "$home/.ssh/authorized_keys"
+grep -qxF "$TOFU_KEY" "$home/.ssh/authorized_keys" || printf '\n%s\n' "$TOFU_KEY" >>"$home/.ssh/authorized_keys"
+chmod 700 "$home/.ssh"
+chmod 600 "$home/.ssh/authorized_keys"
+chown -R tofu:tofu "$home/.ssh"
+
+# The Proxmox user, the role and its rights on the whole server.
+privs="Datastore.Allocate Datastore.AllocateSpace Datastore.AllocateTemplate Datastore.Audit
+SDN.Use Sys.Audit Sys.Modify VM.Allocate VM.Audit VM.Clone VM.Config.CDROM VM.Config.CPU
+VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network
+VM.Config.Options VM.Console VM.GuestAgent.Audit VM.GuestAgent.Unrestricted VM.PowerMgmt Pool.Allocate"
+privs=$(echo $privs)
+pveum user list --output-format json | grep '"tofu@pam"' >/dev/null || pveum user add tofu@pam --comment "OpenTofu provider"
+if pveum role list --output-format json | grep '"KubeCompute"' >/dev/null; then
+  pveum role modify KubeCompute --privs "$privs" --append 1
+else
+  pveum role add KubeCompute --privs "$privs"
+fi
+pveum acl modify / --users tofu@pam --roles KubeCompute
+
+# Add content types to a storage. The types that it has stay.
+setting() {
+  pvesh get "/storage/$1" --output-format json |
+    python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$2"
+}
+add_content() {
+  local have
+  have=$(setting "$1" content)
+  pvesm set "$1" --content "$(printf '%s\n' ${have//,/ } "${@:2}" | grep -vx none | sort -u | paste -sd,)"
+}
+add_content "$DISK_STORAGE" images
+add_content "$FILE_STORAGE" import snippets
+
+# The folder for the snippet. Proxmox removes an empty one, so it gets a file.
+folder="$(setting "$FILE_STORAGE" path)/snippets"
+mkdir -p "$folder"
+chown tofu "$folder"
+touch "$folder/.keep"
+echo "The server is ready."
+BLOCK
+```
 
 ### Steps
 
@@ -35,14 +101,14 @@ Each step has a VS Code task, under "Tasks: Run Task", and a command. Below,
 2. Add the server. Task "Node image: Add Server", or
    `image.sh add lab`. The name has only `a-z`,
    `0-9` and `-`.
-3. Edit `~/.kube-compute/kube-images/lab/server.env`. Replace each
-   `CHANGE_ME`. To use a seed template that the server already has, set
+3. Open the settings with `code ~/.kube-compute/kube-images/lab/server.env`
+   in the VS Code terminal. Replace each `CHANGE_ME`. To use a seed template that the server already has, set
    `SEED_TEMPLATE_VM_ID`.
 4. Log in. Task "Node image: Log In", or `image.sh login lab`. Type the root
    password of the server. The token is valid for 8 hours.
 5. Check. Task "Node image: Check Server", or `image.sh check lab`. It changes
    nothing on the server. Fix each `PROBLEM` line and check again. A
-   `NOT CHECKED` line means that the token may not read that item.
+   `NOT CHECKED` line names an item that the check could not see.
 6. Build. Task "Node image: Build", or
    `PKR_VAR_k8s_version=v1.37.1+rke2r1 image.sh build lab`. Without the
    variable, the command asks for the version. See

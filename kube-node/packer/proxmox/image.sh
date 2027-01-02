@@ -7,6 +7,7 @@
 #
 # This script does not use build.sh or scripts/proxmox-env.sh on purpose: they
 # load the default login in ~/.kube-compute, which can be for another server.
+set +x # a trace would print the token
 set -euo pipefail
 
 # Forget every value that can point at another server. BASH_ENV is first: the
@@ -19,10 +20,24 @@ umask 077
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVERS="$HOME/.kube-compute/kube-images"
-USAGE="Usage: image.sh <add|login|check|build> [server]"
+CMD="bash kube-node/packer/proxmox/image.sh" # as typed in the workspace root
+USAGE="Usage: $CMD <add|login|check|build> [server]"
+# The rights of the role KubeCompute. README.md creates it with this list.
+PRIVILEGES="Datastore.Allocate Datastore.AllocateSpace Datastore.AllocateTemplate Datastore.Audit \
+SDN.Use Sys.Audit Sys.Modify VM.Allocate VM.Audit VM.Clone VM.Config.CDROM VM.Config.CPU \
+VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network \
+VM.Config.Options VM.Console VM.GuestAgent.Audit VM.GuestAgent.Unrestricted VM.PowerMgmt Pool.Allocate"
 
 server="" dir="" token="" seed_id="" seed_ids_in_state="" seed_error="" need_seed=false problems=0
+rights_ok=false snippets="" login_home="" vars_file="" not_checked=()
 declare -A cfg=()
+
+# The paths are globals, so a quote in HOME cannot break the trap.
+cleanup() {
+  [ -z "$login_home" ] || rm -rf "$login_home"
+  [ -z "$vars_file" ] || rm -f "$vars_file"
+}
+trap cleanup EXIT
 
 die() {
   echo "Error: $*" >&2
@@ -32,7 +47,11 @@ problem() {
   problems=$((problems + 1))
   echo "PROBLEM: $*"
 }
-unchecked() { echo "NOT CHECKED: $*"; }
+unchecked() {
+  not_checked+=("$*")
+  echo "NOT CHECKED: $*"
+}
+quote() { printf '%q' "$1"; }
 
 # ---- which server -------------------------------------------------------------
 valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]*$ ]]; }
@@ -52,7 +71,7 @@ pick_server() {
   if [ -z "$server" ]; then
     mapfile -t names < <(list_servers)
     if [ "${#names[@]}" -eq 0 ]; then
-      die "There is no server yet. Add one: image.sh add <server>"
+      die "There is no server yet. Add one: $CMD add NAME"
     elif [ "${#names[@]}" -eq 1 ]; then
       server="${names[0]}"
     elif [ -t 0 ] && [ -t 2 ]; then
@@ -63,7 +82,7 @@ pick_server() {
   fi
   valid_name "$server" || die "A server name has only a-z, 0-9 and '-', and does not start with '-'."
   dir="$SERVERS/$server"
-  [ -f "$dir/server.env" ] || die "There is no server '$server'. Add it: image.sh add $server"
+  [ -f "$dir/server.env" ] || die "There is no server '$server'. Add it: $CMD add $server"
 }
 
 # ---- server.env ---------------------------------------------------------------
@@ -97,9 +116,12 @@ load_config() {
   cfg[PROXMOX_VE_ENDPOINT]="${cfg[PROXMOX_VE_ENDPOINT]:-}"
   cfg[PROXMOX_VE_ENDPOINT]="${cfg[PROXMOX_VE_ENDPOINT]%/}"
 
+  # DISK_STORAGE and FILE_STORAGE are only needed to make a seed: run_check asks for them then.
   for key in PROXMOX_VE_ENDPOINT PROXMOX_NODE DISK_STORAGE FILE_STORAGE BRIDGE; do
     value="${cfg[$key]:-}"
-    if [ -z "$value" ]; then
+    if [[ "$key" == *_STORAGE && ("$value" == "" || "$value" == *CHANGE_ME*) ]]; then
+      continue
+    elif [ -z "$value" ]; then
       bad+=("$key is missing.")
     elif [[ "$value" == *CHANGE_ME* ]]; then
       bad+=("$key still has the example value.")
@@ -131,10 +153,11 @@ load_config() {
 }
 
 # ---- the token and the API ----------------------------------------------------
-read_token() {
+# token_from FILE: sets $token from the file that kube-proxmox-login writes.
+token_from() {
   token=""
-  [ -f "$dir/token" ] || return 1
-  [[ "$(cat "$dir/token")" =~ PROXMOX_VE_API_TOKEN=\'([A-Za-z0-9._@!=-]+)\' ]] || return 1
+  [ -f "$1" ] || return 1
+  [[ "$(cat "$1")" =~ PROXMOX_VE_API_TOKEN=\'([A-Za-z0-9._@!-]+=[A-Za-z0-9._-]+)\' ]] || return 1
   token="${BASH_REMATCH[1]}"
 }
 
@@ -147,6 +170,9 @@ api() {
     out=$'\n000'
   http="${out##*$'\n'}"
   body="${out%$'\n'*}"
+  if [ "$http" = 200 ] && ! jq -e 'has("data")' <<<"$body" >/dev/null 2>&1; then
+    http="200, not JSON"
+  fi
 }
 
 # ---- the seed state -----------------------------------------------------------
@@ -163,6 +189,10 @@ prepare_seed_dir() {
 read_seed_state() {
   local state="$dir/seed/terraform.tfstate" json errors found
   seed_id="" seed_ids_in_state="" seed_error=""
+  if [ -e "$dir/seed/errored.tfstate" ]; then
+    seed_error="tofu could not save the seed state and left $dir/seed/errored.tfstate. Save it with: (cd $(quote "$dir/seed") && TF_DATA_DIR=$(quote "$dir/tfdata") tofu state push errored.tfstate && rm errored.tfstate)"
+    return 1
+  fi
   if [ ! -e "$state" ]; then
     [ ! -e "$state.backup" ] && return 0
     seed_error="The seed state $state is gone, but $state.backup is there. Restore it."
@@ -176,13 +206,9 @@ read_seed_state() {
   errors="$dir/tofu-errors"
   # tofu reads a state only with its providers installed, so init comes first.
   if ! json="$(cd "$dir/seed" && export TF_DATA_DIR="$dir/tfdata" &&
-    tofu init -input=false >"$errors" 2>&1 && tofu state pull 2>"$errors")"; then
-    if [ -n "${TF_ENCRYPTION:-}" ] && jq -e 'has("resources")' "$state" >/dev/null 2>&1; then
-      seed_error="The seed state $state is not encrypted, but TF_ENCRYPTION is set. Run again with TF_ENCRYPTION unset."
-    else
-      seed_error="The seed state $state cannot be read. If it is encrypted, set the TF_ENCRYPTION that wrote it. tofu said:"
-      seed_error+=$'\n'"$(cat "$errors")"
-    fi
+    tofu init -input=false -no-color >"$errors" 2>&1 && tofu state pull -no-color 2>"$errors")"; then
+    seed_error="The seed state $state cannot be read. TF_ENCRYPTION must match how it was written. tofu said:"
+    seed_error+=$'\n'"$(cat "$errors")"
     rm -f "$errors"
     return 1
   fi
@@ -206,6 +232,7 @@ read_seed_state() {
 # check_storage NAME CONTENT...: $body holds the storage list of the node
 check_storage() {
   local storage="$1" content have
+  [[ -n "$storage" && "$storage" != *CHANGE_ME* ]] || return 0
   have="$(jq -r --arg s "$storage" '.data[] | select(.storage == $s) | .content' <<<"$body")"
   if [ -z "$have" ]; then
     problem "Storage '$storage' is not on node '${cfg[PROXMOX_NODE]}', or the token cannot see it. Check the name in server.env."
@@ -217,16 +244,77 @@ check_storage() {
   done
 }
 
+check_rights() {
+  local missing
+  api /access/permissions
+  if [ "$http" != 200 ]; then
+    unchecked "the rights of the token (HTTP $http)"
+    return
+  fi
+  missing="$(jq -r --arg want "$PRIVILEGES" '(.data["/"] // {}) as $have
+    | [$want | split(" ")[] | select($have[.] != 1)] | join(" ")' <<<"$body")"
+  if [ -z "$missing" ]; then
+    rights_ok=true
+    return
+  fi
+  problem "The token lacks these rights: $missing. On the server, as root: pveum role modify KubeCompute --append 1 --privs '$missing' && pveum acl modify / --users tofu@pam --roles KubeCompute && pveum acl modify / --tokens 'tofu@pam!kube-compute' --roles KubeCompute (if the role is not there, run the server block in kube-node/packer/proxmox/README.md)."
+}
+
+# has_seed_tag: a jq filter. The API may separate tags with ';', ',' or a space.
+has_seed_tag='(.tags // "" | split("[;, ]+"; null) | index("seed-template")) != null'
+
+check_seed() {
+  local node="${cfg[PROXMOX_NODE]}"
+  api "/nodes/$node/qemu/$seed_id/config"
+  case "$http" in
+    200)
+      jq -e '.data.template == 1' <<<"$body" >/dev/null ||
+        problem "VM $seed_id on node '$node' is not a template. The seed must be a template."
+      [ -n "${cfg[SEED_TEMPLATE_VM_ID]:-}" ] || jq -e ".data | $has_seed_tag" <<<"$body" >/dev/null ||
+        problem "VM $seed_id on node '$node' has no tag 'seed-template', but the seed state names it. Check what that VM is."
+      ;;
+    500)
+      # HTTP 500 has many causes. Only the VM list can show that the VM is gone.
+      api "/nodes/$node/qemu"
+      if [ "$http" != 200 ] || [ "$rights_ok" != true ] ||
+        ! jq -e --arg id "$seed_id" '(.data | length) > 0 and all(.data[]; (.vmid | tostring) != $id)' <<<"$body" >/dev/null; then
+        unchecked "seed template VM $seed_id (the server answered HTTP 500 for it)"
+      elif [ -n "${cfg[SEED_TEMPLATE_VM_ID]:-}" ]; then
+        problem "Node '$node' has no VM $seed_id. Fix or remove SEED_TEMPLATE_VM_ID in server.env."
+      else
+        problem "The seed state names VM $seed_id, but node '$node' has no such VM. If the seed was deleted and you want a new one, move $dir/seed/terraform.tfstate away."
+      fi
+      ;;
+    *) unchecked "seed template VM $seed_id (HTTP $http)" ;;
+  esac
+}
+
+# A seed that the state does not know must not get a second one beside it.
+check_other_seed() {
+  local node="${cfg[PROXMOX_NODE]}" other
+  api "/nodes/$node/qemu"
+  if [ "$http" != 200 ] || jq -e '.data | length == 0' <<<"$body" >/dev/null; then
+    unchecked "whether the node has a seed template (HTTP $http, no VM shown)"
+    return
+  fi
+  other="$(jq -r --arg mine " $seed_ids_in_state " "
+    [.data[] | select($has_seed_tag) | .vmid | tostring
+     | . as \$id | select(\$mine | contains(\" \" + \$id + \" \") | not)]
+    | join(\", \")" <<<"$body")"
+  [ -z "$other" ] ||
+    problem "Node '$node' already has a seed template (VM $other). Set SEED_TEMPLATE_VM_ID in server.env to use it."
+}
+
 check_api() {
-  local node="${cfg[PROXMOX_NODE]}" bridge="${cfg[BRIDGE]}" names other
+  local node="${cfg[PROXMOX_NODE]}" bridge="${cfg[BRIDGE]}" storage="${cfg[FILE_STORAGE]:-}" names path
   api /version
   case "$http" in
     200) ;;
     401)
-      problem "The server refused the login token (HTTP 401). It is missing or expired. Run: image.sh login $server"
+      problem "The server refused the login token (HTTP 401). It is missing or expired. Run: $CMD login $server"
       return
       ;;
-    403) unchecked "the API version (HTTP 403)." ;;
+    403) unchecked "the API version (HTTP 403)" ;;
     000)
       problem "Cannot reach ${cfg[PROXMOX_VE_ENDPOINT]}. Check PROXMOX_VE_ENDPOINT and the network."
       return
@@ -236,10 +324,11 @@ check_api() {
       return
       ;;
   esac
+  check_rights
 
   api /nodes
   if [ "$http" != 200 ]; then
-    unchecked "the node name (HTTP $http)."
+    unchecked "the node name (HTTP $http)"
   elif ! jq -e --arg n "$node" 'any(.data[]; .node == $n)' <<<"$body" >/dev/null; then
     names="$(jq -r '[.data[].node] | join(", ")' <<<"$body")"
     problem "Node '$node' is unknown. The server has: $names. Fix PROXMOX_NODE in server.env."
@@ -249,70 +338,58 @@ check_api() {
   if [ "$need_seed" = true ]; then
     api "/nodes/$node/storage"
     if [ "$http" != 200 ] || jq -e '.data | length == 0' <<<"$body" >/dev/null; then
-      unchecked "the storages (HTTP $http, no storage shown)."
+      unchecked "the storages (HTTP $http, no storage shown)"
     else
-      check_storage "${cfg[DISK_STORAGE]}" images
-      check_storage "${cfg[FILE_STORAGE]}" import snippets
+      check_storage "${cfg[DISK_STORAGE]:-}" images
+      check_storage "$storage" import snippets
+    fi
+    if [[ -n "$storage" && "$storage" != *CHANGE_ME* ]]; then
+      api "/storage/$storage"
+      [ "$http" != 200 ] || path="$(jq -r '.data.path // empty' <<<"$body")"
+      [[ -z "${path:-}" || "$path" == *$'\n'* ]] || snippets="${path%/}/snippets"
     fi
   fi
 
   api "/nodes/$node/network?type=any_bridge"
   if [ "$http" != 200 ] || jq -e '.data | length == 0' <<<"$body" >/dev/null; then
-    unchecked "bridge '$bridge' (HTTP $http, no bridge shown)."
+    unchecked "bridge '$bridge' (HTTP $http, no bridge shown)"
   elif ! jq -e --arg b "$bridge" 'any(.data[]; .iface == $b)' <<<"$body" >/dev/null; then
     problem "Bridge '$bridge' is not on node '$node', or the token cannot see it. Fix BRIDGE in server.env."
   fi
 
   if [ -n "$seed_id" ]; then
-    api "/nodes/$node/qemu/$seed_id/config"
-    case "$http" in
-      200)
-        jq -e '.data.template == 1' <<<"$body" >/dev/null ||
-          problem "VM $seed_id on node '$node' is not a template. The seed must be a template."
-        ;;
-      500)
-        if [ -n "${cfg[SEED_TEMPLATE_VM_ID]:-}" ]; then
-          problem "Node '$node' has no VM $seed_id. Fix or remove SEED_TEMPLATE_VM_ID in server.env."
-        else
-          problem "The seed state names VM $seed_id, but node '$node' has no such VM. To make a new seed, move $dir/seed/terraform.tfstate away."
-        fi
-        ;;
-      *) unchecked "seed template $seed_id (HTTP $http)." ;;
-    esac
+    check_seed
   elif [ "$need_seed" = true ]; then
-    api "/nodes/$node/qemu"
-    if [ "$http" != 200 ]; then
-      unchecked "whether the node has a seed template (HTTP $http)."
-      return
-    fi
-    other="$(jq -r --arg mine " $seed_ids_in_state " '
-      [.data[]
-       | select((.tags // "" | split(";") | index("seed-template")) != null)
-       | .vmid | tostring
-       | . as $id | select($mine | contains(" " + $id + " ") | not)]
-      | join(", ")' <<<"$body")"
-    [ -z "$other" ] ||
-      problem "Node '$node' already has a seed template (VM $other). Set SEED_TEMPLATE_VM_ID in server.env to use it."
+    check_other_seed
   fi
 }
 
 check_keys() {
-  local vm_key="${cfg[VM_SSH_KEY_FILE]}" key="${cfg[PROXMOX_SSH_KEY_FILE]}"
+  local vm_key="${cfg[VM_SSH_KEY_FILE]}" key="${cfg[PROXMOX_SSH_KEY_FILE]}" rc=0
   local target="${cfg[PROXMOX_SSH_USER]}@${cfg[PROXMOX_SSH_ADDRESS]}"
-  [ -r "$vm_key" ] || problem "The VM SSH key $vm_key is missing. Make it: ssh-keygen -t ed25519 -f $vm_key"
-  # The other two are only needed to make a seed.
+  [ -r "$vm_key" ] || problem "The VM SSH key $vm_key is missing. Make it: ssh-keygen -t ed25519 -f $(quote "$vm_key")"
+  # The rest is only needed to make a seed.
   [ "$need_seed" = true ] || return 0
-  [ -r "$vm_key.pub" ] || problem "The public key $vm_key.pub is missing. Make it: ssh-keygen -y -f $vm_key > $vm_key.pub"
+  [ -r "$vm_key.pub" ] ||
+    problem "The public key $vm_key.pub is missing. Make it: ssh-keygen -y -f $(quote "$vm_key") > $(quote "$vm_key.pub")"
   if [ ! -r "$key" ]; then
     problem "The SSH key $key for user ${cfg[PROXMOX_SSH_USER]} is missing. Put it there, or set PROXMOX_SSH_KEY_FILE."
-  elif ! ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
-    -o IdentitiesOnly=yes -i "$key" "$target" true >/dev/null 2>&1; then
-    problem "Cannot log in to $target over SSH with $key. Create the user on the server and add the public key."
+    return
   fi
+  # The folder goes in on stdin, so the server's shell never parses it.
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
+    -i "$key" "$target" 'IFS= read -r folder; [ -z "$folder" ] || test -w "$folder" || exit 3' \
+    <<<"$snippets" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) [ -n "$snippets" ] || unchecked "that ${cfg[PROXMOX_SSH_USER]} can write the snippets folder (its path cannot be read)" ;;
+    3) problem "$target cannot write $snippets on the server. Run the server block in kube-node/packer/proxmox/README.md." ;;
+    *) problem "Cannot log in to $target over SSH with $key. Run the server block in kube-node/packer/proxmox/README.md." ;;
+  esac
 }
 
 run_check() {
-  problems=0 need_seed=false
+  local key list
+  problems=0 need_seed=false rights_ok=false snippets="" not_checked=()
   echo "Checking server '$server' (${cfg[PROXMOX_VE_ENDPOINT]}, node ${cfg[PROXMOX_NODE]})."
   if [ -n "${cfg[SEED_TEMPLATE_VM_ID]:-}" ]; then
     seed_id="${cfg[SEED_TEMPLATE_VM_ID]}"
@@ -321,20 +398,32 @@ run_check() {
   else
     problem "$seed_error"
   fi
-  if read_token; then
+  if [ "$need_seed" = true ]; then
+    for key in DISK_STORAGE FILE_STORAGE; do
+      [[ -n "${cfg[$key]:-}" && "${cfg[$key]}" != *CHANGE_ME* ]] ||
+        problem "$key is not set in $dir/server.env. The build needs it to make the seed."
+    done
+  fi
+  if token_from "$dir/token"; then
     check_api
   else
-    problem "There is no login token. Run: image.sh login $server"
+    problem "There is no login token. Run: $CMD login $server"
   fi
   check_keys
   if [ "$problems" -gt 0 ]; then
     echo "$problems problem(s) found."
     return 1
   fi
-  if [ "$need_seed" = true ]; then
-    echo "No problem found. The build will first make the seed template."
+  if [ "${#not_checked[@]}" -gt 0 ]; then
+    list="$(printf '%s; ' "${not_checked[@]}")"
+    echo "Not all was checked: ${list%; }. The rest is fine."
   else
-    echo "No problem found. The seed template is VM $seed_id."
+    echo "No problem found."
+  fi
+  if [ "$need_seed" = true ]; then
+    echo "The build will first make the seed template."
+  else
+    echo "The seed template is VM $seed_id."
   fi
 }
 
@@ -344,7 +433,7 @@ cmd_add() {
   if [ -z "$server" ] && [ -t 0 ]; then
     read -rp "Name for the server (a-z, 0-9, -): " server
   fi
-  [ -n "$server" ] || die "Name the server: image.sh add <server>"
+  [ -n "$server" ] || die "Name the server: $CMD add NAME"
   valid_name "$server" || die "A server name has only a-z, 0-9 and '-', and does not start with '-'."
   dir="$SERVERS/$server"
   mkdir -p "$dir"
@@ -356,23 +445,21 @@ cmd_add() {
   cp "$HERE/server.env.example" "$dir/server.env"
   chmod 600 "$dir/server.env"
   echo "Added server '$server'."
-  echo "1. Edit $dir/server.env"
-  echo "2. Run: image.sh login $server"
+  echo "1. Edit the settings: code $(quote "$dir/server.env")"
+  echo "2. Log in: $CMD login $server"
 }
 
 # kube-proxmox-login always writes $HOME/.kube-compute/proxmox. It gets a HOME
 # of its own, so the default login stays as it is. ssh still reads the real
 # ~/.ssh: it takes the home folder from the password database, not from HOME.
 cmd_login() {
-  local home new
-  home="$(mktemp -d "$dir/login.XXXXXX")"
-  # shellcheck disable=SC2064 # expand now: $home is local
-  trap "rm -rf '$home'" EXIT
-  HOME="$home" PROXMOX_VE_ENDPOINT="https://${cfg[PROXMOX_SSH_ADDRESS]}:8006" kube-proxmox-login >/dev/null ||
-    die "The login failed. The old token of '$server' is unchanged."
-  new="$home/.kube-compute/proxmox"
-  { [ -s "$new" ] && grep -Eq "PROXMOX_VE_API_TOKEN='[^'=]+=[^']+'" "$new"; } ||
-    die "The login gave no token. The old token of '$server' is unchanged."
+  local new unchanged
+  unchanged="The saved token file of '$server' is unchanged, but the server may already have replaced the token. Log in again."
+  login_home="$(mktemp -d "$dir/login.XXXXXX")"
+  HOME="$login_home" PROXMOX_VE_ENDPOINT="https://${cfg[PROXMOX_SSH_ADDRESS]}:8006" kube-proxmox-login >/dev/null ||
+    die "The login failed. $unchanged"
+  new="$login_home/.kube-compute/proxmox"
+  token_from "$new" || die "The login gave no usable token. $unchanged"
   chmod 600 "$new"
   mv -f "$new" "$dir/token"
   echo "Logged in to '$server'. The token is valid for 8 hours."
@@ -394,7 +481,11 @@ create_seed() {
       -var "proxmox_ssh_user=${cfg[PROXMOX_SSH_USER]}" \
       -var "proxmox_ssh_key_file=${cfg[PROXMOX_SSH_KEY_FILE]}" \
       -var "ssh_public_key_path=${cfg[VM_SSH_KEY_FILE]}.pub"
-  ) || die "The seed was not made. Run build again after you fix the cause."
+  ) || {
+    echo "The seed was not made. If you did not type yes, there is nothing to fix." >&2
+    echo "If tofu showed an error, fix it and run: $CMD build $server" >&2
+    exit 1
+  }
   read_seed_state || die "$seed_error"
   [ -n "$seed_id" ] || die "tofu ended, but the state holds no seed."
   echo "Seed template: VM $seed_id"
@@ -431,47 +522,55 @@ extra_playbook_path              = $(hcl_string "${PKR_VAR_extra_playbook_path:-
 EOF
 }
 
-show_template() {
-  local suffix="$1" found=""
+# vm_list: sets $body to the VM list of the node. Returns 1 when it is not readable.
+vm_list() {
   api "/nodes/${cfg[PROXMOX_NODE]}/qemu"
-  if [ "$http" = 200 ]; then
-    found="$(jq -r --arg end "-$suffix" '
+  [ "$http" = 200 ]
+}
+
+# show_template VERSION SUFFIX BEFORE: names the template only when exactly one
+# new VM has the name of this build. BEFORE holds the VM IDs from before it.
+show_template() {
+  local version="$1" suffix="$2" before="$3" found=""
+  if [ -n "$before" ] && vm_list; then
+    found="$(jq -r --arg start "almalinux10-kube-node-${version//+/-}-" --arg suffix "$suffix" --argjson before "$before" '
       .data[]
-      | select(.template == 1 and (.name | startswith("almalinux10-kube-node-")) and (.name | endswith($end)))
+      | select(.template == 1 and ((.name // "") | startswith($start)))
+      | select(.name[($start | length):] | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}-" + $suffix + "$"))
+      | select([.vmid] | inside($before) | not)
       | "New template: \(.name)\nTemplate VM ID: \(.vmid)"' <<<"$body")"
   fi
   echo
-  if [ -n "$found" ]; then
+  if [ "$(grep -c '^Template VM ID:' <<<"$found")" -eq 1 ]; then
     echo "$found"
   else
-    echo "The build is done, but the template ID could not be read (HTTP $http)."
+    echo "The build is done, but it is not clear which VM is the new template."
     echo "Look on node '${cfg[PROXMOX_NODE]}' for the template whose name ends in -$suffix."
   fi
 }
 
 cmd_build() {
-  local version="${PKR_VAR_k8s_version:-}" suffix vars args=()
-  run_check || die "Fix the problems above, then run build again."
+  local version="${PKR_VAR_k8s_version:-}" suffix before="" args=()
+  run_check || die "Fix the problems above, then run: $CMD build $server"
   if [ -z "$version" ] && [ -t 0 ]; then
     read -rp "RKE2 version (the k8sVersion of the platform ref, for example v1.37.1+rke2r1): " version
   fi
-  [ -n "$version" ] || die "Set PKR_VAR_k8s_version to the k8sVersion of the platform ref, for example v1.37.1+rke2r1."
+  [ -n "$version" ] || die "Set the k8sVersion of the platform ref, for example: PKR_VAR_k8s_version=v1.37.1+rke2r1 $CMD build $server"
   [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+rke2r[0-9]+$ ]] || die "The RKE2 version must look like v1.37.1+rke2r1."
   suffix="${BUILD_ID:-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')}"
+  [[ "$suffix" =~ ^[A-Za-z0-9-]+$ ]] || die "BUILD_ID can only have letters, digits and '-'."
 
   [ "$need_seed" != true ] || create_seed
 
-  vars="$dir/build.pkrvars.hcl"
-  # The file holds the token, so it goes away when the build ends.
-  # shellcheck disable=SC2064 # expand now: $vars is local
-  trap "rm -f '$vars'" EXIT
-  write_packer_vars "$vars" "$version" "$suffix"
+  ! vm_list || before="$(jq -c '[.data[].vmid]' <<<"$body")"
+  vars_file="$dir/build.pkrvars.hcl" # holds the token; cleanup removes it
+  write_packer_vars "$vars_file" "$version" "$suffix"
   [ "${PACKER_BUILD_TIMESTAMPS:-0}" != 1 ] || args=(-timestamp-ui)
   (
     # The playbook path in the template is relative to this folder.
-    cd "$HERE" && packer init . && packer build "${args[@]}" -var-file="$vars" .
+    cd "$HERE" && packer init . && packer build "${args[@]}" -var-file="$vars_file" .
   ) || die "The Packer build failed. See the output above."
-  show_template "$suffix"
+  show_template "$version" "$suffix" "$before"
 }
 
 command="${1:-}"

@@ -63,6 +63,8 @@ if [ ! -d "$api" ]; then printf '\n000'; exit 7; fi
 case "$path" in
   /version) name=version ;;
   /nodes) name=nodes ;;
+  /access/permissions) name=permissions ;;
+  /storage/*) name="storage-${path#/storage/}" ;;
   */storage) name=storage ;;
   */network\?type=any_bridge) name=network ;;
   */qemu) name=qemu ;;
@@ -103,7 +105,8 @@ JSON
       echo '{"encrypted_data":"x"}' >terraform.tfstate
     fi
     host="${PROXMOX_VE_ENDPOINT#https://}"
-    printf '200\n{"data":{"template":1}}\n' >"$WORK/api/${host%%:*}/config-$id"
+    printf '200\n{"data":{"template":1,"tags":"kube-image;seed-template"}}\n' >"$WORK/api/${host%%:*}/config-$id"
+    [ ! -f "$WORK/apply-fails" ] || exit 1
     ;;
 esac
 EOF
@@ -119,19 +122,27 @@ done
 [ ! -f "$WORK/packer-fails" ] || exit 1
 [ -f "$WORK/last.pkrvars.hcl" ] || exit 0
 value() { sed -n "s/^$1 *= \"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$WORK/last.pkrvars.hcl"; }
+stat -c %a "${PWD:+$(sed -n 's/.*-var-file=\([^ ]*\).*/\1/p' <<<"$*")}" >"$WORK/var-mode"
 host="$(value proxmox_url)"
 host="${host#https://}"
-cat >"$WORK/api/${host%%:*}/qemu" <<JSON
-200
-{"data":[{"vmid":901,"template":1,"name":"almalinux10-kube-node-v1.0.0-rke2r1-2026-01-01-other"},
-{"vmid":950,"template":1,"name":"almalinux10-kube-node-v1.37.1-rke2r1-2026-01-02-$(value build_id_override)"}]}
-JSON
+list="$WORK/api/${host%%:*}/qemu"
+start=almalinux10-kube-node-v1.37.1-rke2r1-2026-01-02
+new="{\"vmid\":950,\"template\":1,\"name\":\"$start-$(value build_id_override)\"}"
+[ ! -f "$WORK/packer-two" ] || new="$new,{\"vmid\":951,\"template\":1,\"name\":\"$start-$(value build_id_override)\"}"
+data="$(tail -n +2 "$list" | jq -c ".data + [{\"vmid\":940,\"template\":1,\"name\":\"$start-zzzz\"},$new]")"
+printf '200\n{"data":%s}\n' "$data" >"$list"
 EOF
 
 cat >"$BIN/ssh" <<'EOF'
 #!/usr/bin/env bash
 echo "ssh $*" >>"$WORK/calls.log"
 [ ! -f "$WORK/ssh-fails" ] || exit 255
+case "$*" in
+  *"test -w"*)
+    cat >"$WORK/ssh-stdin"
+    [ ! -f "$WORK/not-writable" ] || exit 3
+    ;;
+esac
 # The real login script runs "bash -s" on the server and reads the secret.
 case "$*" in *"bash -s") cat >/dev/null; echo real-login-secret ;; esac
 EOF
@@ -144,6 +155,10 @@ mkdir -p "$HOME/.kube-compute"
 if [ -f "$WORK/login-fails" ]; then
   : >"$HOME/.kube-compute/proxmox"
   exit 1
+fi
+if [ -f "$WORK/login-writes" ]; then
+  cp "$WORK/login-writes" "$HOME/.kube-compute/proxmox"
+  exit 0
 fi
 echo "export PROXMOX_VE_API_TOKEN='tofu@pam!kube-compute=secret-${host%%.*}'" >"$HOME/.kube-compute/proxmox"
 echo "Token refreshed"
@@ -199,6 +214,8 @@ run() {
 # api HOST NAME CODE BODY
 api() { printf '%s\n%s\n' "$3" "$4" >"$WORK/api/$1/$2"; }
 # healthy HOST: a server where nothing is missing
+ALL_PRIVILEGES="$(sed -n '/^privs="/,/"$/p' "$ROOT/kube-node/packer/proxmox/README.md" | tr -d '"' | sed 's/^privs=//')"
+permissions() { jq -cn --arg p "$*" '{data: {"/": ($p | split("\\s+"; null) | map(select(. != "")) | map({(.): 1}) | add // {})}}'; }
 healthy() {
   local h="$1"
   rm -rf "${WORK:?}/api/$h"
@@ -208,7 +225,9 @@ healthy() {
   api "$h" nodes 200 "{\"data\":[{\"node\":\"${h%%.*}\"}]}"
   api "$h" storage 200 '{"data":[{"storage":"fast","content":"images,rootdir"},{"storage":"files","content":"import,snippets,iso"}]}'
   api "$h" network 200 '{"data":[{"iface":"vmbr0"},{"iface":"vmbr7"}]}'
-  api "$h" qemu 200 '{"data":[]}'
+  api "$h" qemu 200 '{"data":[{"vmid":100,"tags":""}]}'
+  api "$h" permissions 200 "$(permissions "$ALL_PRIVILEGES")"
+  api "$h" storage-files 200 '{"data":{"path":"/srv/it'\''s files"}}'
 }
 # settings NAME [LINE...]: writes server.env for pve-NAME
 settings() {
@@ -244,7 +263,7 @@ expect "add: server.env is private" test "$(stat -c %a "$ALPHA/server.env")" = 6
 
 run check alpha
 expect "example values: fails" test "$code" -ne 0
-for key in PROXMOX_VE_ENDPOINT PROXMOX_NODE DISK_STORAGE FILE_STORAGE; do
+for key in PROXMOX_VE_ENDPOINT PROXMOX_NODE; do
   expect "example values: $key is named" mentions "$key still has the example value."
 done
 expect "example values: no server is contacted" not_called curl
@@ -316,13 +335,24 @@ run login alpha
 run login beta
 BETA_BEFORE="$(snapshot "$BETA")"
 
+for content in '' "export PROXMOX_VE_API_TOKEN='tofu@pam!kube-compute='" "export PROXMOX_VE_API_TOKEN='a b=c'"; do
+  printf '%s\n' "$content" >"$WORK/login-writes"
+  run login alpha
+  expect "login that writes '$content': fails" test "$code" -ne 0
+  expect "login that writes '$content': keeps the old token" grep -q secret-alpha "$ALPHA/token"
+  expect "login that writes '$content': warns" mentions "may already have replaced the token"
+done
+rm "$WORK/login-writes"
+
 # --- check
 run check alpha
 expect "check: a healthy server passes" test "$code" -eq 0
 expect "check: says that a seed will be made" mentions "will first make the seed template"
+expect "check: says no problem when all was checked" mentions "No problem found."
+expect "check: asks tofu about the snippets folder" test "$(cat "$WORK/ssh-stdin")" = "/srv/it's files/snippets"
 expect "check: only reads" not_called " -X "
 expect "check: sends no data" not_called " -d "
-expect "check: tests SSH as the tofu user" called "tofu@alpha.example.com true"
+expect "check: tests SSH as the tofu user" called "tofu@alpha.example.com IFS="
 expect "check: makes no seed" not_called "tofu apply"
 
 # broken NAME TEXT: check must fail and say TEXT, then the server is healthy again
@@ -333,7 +363,7 @@ broken() {
   healthy alpha.example.com
 }
 echo 'x=y' >"$WORK/api/alpha.example.com/token"
-broken "expired token" "Run: image.sh login alpha"
+broken "expired token" "image.sh login alpha"
 mv "$ALPHA/token" "$WORK/token"
 broken "no token" "There is no login token."
 mv "$WORK/token" "$ALPHA/token"
@@ -375,11 +405,50 @@ run check alpha
 expect "check, HTTP 403: passes" test "$code" -eq 0
 expect "check, HTTP 403: says not checked" mentions "NOT CHECKED: bridge 'vmbr0' (HTTP 403"
 expect "check, HTTP 403: does not call it missing" not_mentions "PROBLEM"
+expect "check, HTTP 403: does not say that no problem was found" not_mentions "No problem found"
+expect "check, HTTP 403: says what was not checked" mentions "Not all was checked: the node name"
 healthy alpha.example.com
+
+# not_checked NAME TEXT: passes, says TEXT was not checked, and never "No problem found"
+not_checked() {
+  run check alpha
+  expect "check, $1: passes" test "$code" -eq 0
+  expect "check, $1: says not checked" mentions "NOT CHECKED: $2"
+  expect "check, $1: does not say that no problem was found" not_mentions "No problem found"
+  expect "check, $1: calls nothing a problem" not_mentions "PROBLEM"
+  healthy alpha.example.com
+}
+api alpha.example.com permissions 200 '{"data":{}}'
+broken "a token with no rights" "The token lacks these rights: Datastore.Allocate Datastore.AllocateSpace"
+api alpha.example.com permissions 200 "$(permissions "${ALL_PRIVILEGES/VM.Clone/}")"
+run check alpha
+expect "check, one right missing: names only that one" mentions "The token lacks these rights: VM.Clone."
+expect "check, one right missing: gives the fix" mentions "pveum role modify KubeCompute --append 1 --privs 'VM.Clone'"
+healthy alpha.example.com
+api alpha.example.com permissions 403 '{"data":null}'
+not_checked "rights not readable" "the rights of the token"
+api alpha.example.com version 403 '{"data":null}'
+not_checked "API version forbidden" "the API version (HTTP 403)"
+api alpha.example.com version 200 '<html>hello</html>'
+broken "not a Proxmox API" "answered HTTP 200, not JSON."
+expect "check, not JSON: one problem for it, and no jq error" not_mentions "parse error"
+api alpha.example.com nodes 200 '<html>'
+not_checked "a node list that is not JSON" "the node name (HTTP 200, not JSON)"
+touch "$WORK/not-writable"
+broken "snippets not writable" "cannot write /srv/it's files/snippets"
+rm "$WORK/not-writable"
+api alpha.example.com storage-files 403 '{"data":null}'
+not_checked "storage path not readable" "that tofu can write the snippets folder"
+api alpha.example.com qemu 200 '{"data":[]}'
+not_checked "an empty VM list" "whether the node has a seed template"
+for tags in 'a;seed-template' 'a, seed-template' 'seed-template other'; do
+  api alpha.example.com qemu 200 "{\"data\":[{\"vmid\":77,\"tags\":\"$tags\"}]}"
+  broken "seed tags '$tags'" "already has a seed template (VM 77)"
+done
 
 # --- build
 run build alpha
-expect "build, no version and no terminal: fails" mentions "Set PKR_VAR_k8s_version"
+expect "build, no version and no terminal: fails" mentions "PKR_VAR_k8s_version=v1.37.1+rke2r1 bash kube-node"
 expect "build, no version: makes no seed" not_called "tofu apply"
 extra=(PKR_VAR_k8s_version=v1.37.1+rke2r1)
 touch "$WORK/ssh-fails"
@@ -394,6 +463,8 @@ input=no
 run build alpha
 expect "build, plan not approved: fails" test "$code" -ne 0
 expect "build, plan not approved: runs no packer" not_called packer
+expect "build, plan not approved: no error to fix" mentions "there is nothing to fix"
+expect "build, plan not approved: is not called an error" not_mentions "Error:"
 
 # Files in the checkout that must not reach a server build.
 cat >"$REPO/kube-node/packer/proxmox/proxmox.auto.pkrvars.hcl" <<'EOF'
@@ -429,6 +500,9 @@ for line in 'proxmox_url                      = "https://alpha.example.com:8006/
 done
 expect "build: prints the template ID" mentions "Template VM ID: 950"
 expect "build: prints the template name" mentions "New template: almalinux10-kube-node-v1.37.1-rke2r1-2026-01-02-"
+expect "build: the var file is private" test "$(cat "$WORK/var-mode")" = 600
+expect "build: the state is private" test "$(stat -c %a "$ALPHA/seed/terraform.tfstate")" = 600
+expect "build: names one template only" test "$(grep -c '^Template VM ID:' <<<"$out")" -eq 1
 expect "build: removes the var file" test ! -e "$ALPHA/build.pkrvars.hcl"
 expect "build: the checkout is unchanged" test "$(snapshot "$REPO")" = "$CHECKOUT_BEFORE"
 cp "$vars" "$WORK/generated.pkrvars.hcl"
@@ -440,6 +514,22 @@ run build alpha
 expect "second build: exits 0" test "$code" -eq 0
 expect "second build: makes no second seed" not_called "tofu apply"
 expect "second build: uses the seed of the state" grep -qx 'seed_template_vm_id              = 201' "$vars"
+
+# A template of an earlier build with the same BUILD_ID, and a VM with no name.
+api alpha.example.com qemu 200 '{"data":[{"vmid":900,"template":1,"name":"almalinux10-kube-node-v1.37.1-rke2r1-2026-01-01-same"},{"vmid":100,"template":1}]}'
+extra+=(BUILD_ID=same)
+run build alpha
+expect "reused BUILD_ID: names the new template" mentions "Template VM ID: 950"
+expect "reused BUILD_ID: names no old template" test "$(grep -c '^Template VM ID:' <<<"$out")" -eq 1
+api alpha.example.com qemu 200 '{"data":[{"vmid":100}]}'
+touch "$WORK/packer-two"
+run build alpha
+expect "two new templates: names none" not_mentions "Template VM ID:"
+expect "two new templates: says so" mentions "not clear which VM is the new template"
+rm "$WORK/packer-two"
+extra=(PKR_VAR_k8s_version=v1.37.1+rke2r1)
+healthy alpha.example.com
+api alpha.example.com config-201 200 '{"data":{"template":1,"tags":"kube-image;seed-template"}}'
 
 touch "$WORK/packer-fails"
 run build alpha
@@ -469,8 +559,14 @@ cp "$WORK/good-state" "$state.backup"
 no_second_seed "that is only a backup" "Restore it"
 rm "$state.backup"
 cp "$WORK/good-state" "$state"
+touch "$ALPHA/seed/errored.tfstate"
+no_second_seed "that tofu could not save" "tofu state push errored.tfstate"
+rm "$state"
+no_second_seed "that was never saved" "errored.tfstate"
+rm "$ALPHA/seed/errored.tfstate"
+cp "$WORK/good-state" "$state"
 extra+=(TF_ENCRYPTION=x)
-no_second_seed "unencrypted with TF_ENCRYPTION set" "is not encrypted, but TF_ENCRYPTION is set"
+no_second_seed "unencrypted with TF_ENCRYPTION set" "unencrypted payload"
 cp "$WORK/good-state" "$WORK/plain-state"
 echo '{"encrypted_data":"x"}' >"$state"
 input=""
@@ -478,7 +574,7 @@ run build alpha
 expect "encrypted state with TF_ENCRYPTION: builds" test "$code" -eq 0
 expect "encrypted state with TF_ENCRYPTION: makes no second seed" not_called "tofu apply"
 extra=(PKR_VAR_k8s_version=v1.37.1+rke2r1)
-no_second_seed "encrypted without TF_ENCRYPTION" "set the TF_ENCRYPTION"
+no_second_seed "encrypted without TF_ENCRYPTION" "TF_ENCRYPTION must match"
 
 reset_seed
 extra+=(TF_ENCRYPTION=x)
@@ -490,6 +586,51 @@ expect "new seed with TF_ENCRYPTION: the second run makes none" not_called "tofu
 extra=(PKR_VAR_k8s_version=v1.37.1+rke2r1)
 
 reset_seed
+healthy alpha.example.com
+touch "$WORK/apply-fails"
+input=yes
+run build alpha
+expect "apply fails after it saved the seed: fails" test "$code" -ne 0
+expect "apply fails after it saved the seed: runs no packer" not_called packer
+rm "$WORK/apply-fails"
+run build alpha
+expect "the next build: exits 0" test "$code" -eq 0
+expect "the next build: makes no second seed" not_called "tofu apply"
+
+sed -i 's/"attributes"/"status":"tainted","attributes"/' "$state"
+run check alpha
+expect "tainted seed: a seed is still to be made" mentions "will first make the seed template"
+expect "tainted seed: its VM is not taken for an unknown seed" not_mentions "already has a seed template"
+run build alpha
+expect "tainted seed: build applies again" called "tofu apply"
+
+# The seed of the state on the server: tags, and HTTP 500
+input=""
+api alpha.example.com config-201 200 '{"data":{"template":1,"tags":"kube-image"}}'
+broken "the state's VM has no seed tag" "VM 201 on node 'alpha' has no tag 'seed-template'"
+api alpha.example.com config-201 200 '{"data":{"template":1,"tags":"kube-image, seed-template"}}'
+run check alpha
+expect "check, seed tag after a comma: passes" test "$code" -eq 0
+api alpha.example.com config-201 500 '{"data":null}'
+broken "the seed is gone" "no such VM. If the seed was deleted"
+api alpha.example.com config-201 500 '{"data":null}'
+api alpha.example.com qemu 200 '{"data":[{"vmid":201,"tags":"seed-template"}]}'
+not_checked "HTTP 500 but the VM is listed" "seed template VM 201"
+for list in '200 {"data":[]}' '500 {"data":null}'; do
+  api alpha.example.com config-201 500 '{"data":null}'
+  api alpha.example.com qemu "${list%% *}" "${list#* }"
+  run check alpha
+  expect "check, HTTP 500 and list $list: not checked" mentions "NOT CHECKED: seed template VM 201"
+  expect "check, HTTP 500 and list $list: no advice to move the state" not_mentions "move "
+  healthy alpha.example.com
+done
+api alpha.example.com config-201 500 '{"data":null}'
+api alpha.example.com permissions 403 '{"data":null}'
+run check alpha
+expect "check, HTTP 500 and unknown rights: no advice to move the state" not_mentions "move "
+healthy alpha.example.com
+
+reset_seed
 api alpha.example.com config-300 200 '{"data":{"template":1}}'
 settings alpha SEED_TEMPLATE_VM_ID=300 BRIDGE=vmbr7
 mv "$FAKE_HOME/.ssh/id_ed25519_tofu" "$WORK/key"
@@ -497,12 +638,24 @@ input=""
 run build alpha
 expect "existing seed: builds without the tofu key" test "$code" -eq 0
 expect "existing seed: never runs tofu" not_called "tofu "
+printf 'PROXMOX_VE_ENDPOINT=https://alpha.example.com:8006\nPROXMOX_NODE=alpha\nSEED_TEMPLATE_VM_ID=300\nDISK_STORAGE=CHANGE_ME\n' >"$ALPHA/server.env"
+run check alpha
+expect "existing seed: needs no storage setting" test "$code" -eq 0
+settings alpha SEED_TEMPLATE_VM_ID=300 BRIDGE=vmbr7
 expect "existing seed: packer clones it" grep -qx 'seed_template_vm_id              = 300' "$vars"
 expect "the bridge setting reaches packer" grep -qx 'network_bridge                   = "vmbr7"' "$vars"
 mv "$WORK/key" "$FAKE_HOME/.ssh/id_ed25519_tofu"
 settings alpha SEED_TEMPLATE_VM_ID=301
 run check alpha
 expect "existing seed that is not there: fails" mentions "has no VM 301"
+api alpha.example.com config-301 200 '{"data":{"template":0}}'
+run check alpha
+expect "existing seed that is not a template: fails" mentions "VM 301 on node 'alpha' is not a template"
+printf 'PROXMOX_VE_ENDPOINT=https://alpha.example.com:8006\nPROXMOX_NODE=alpha\nDISK_STORAGE=CHANGE_ME\n' >"$ALPHA/server.env"
+run check alpha
+for key in DISK_STORAGE FILE_STORAGE; do
+  expect "a new seed needs $key" mentions "PROBLEM: $key is not set"
+done
 
 # Windows line ends and a byte order mark
 settings alpha SEED_TEMPLATE_VM_ID=300 'BRIDGE="vmbr7"'
@@ -516,6 +669,97 @@ expect "all of alpha's work leaves beta unchanged" test "$(snapshot "$BETA")" = 
 run check beta
 expect "beta: passes" test "$code" -eq 0
 expect "beta: talks only to beta" not_called alpha
+
+# A quote in HOME must not break the traps.
+QUOTED="$WORK/o'home"
+cp -R "$FAKE_HOME" "$QUOTED"
+rm -rf "$QUOTED/.kube-compute/kube-images"
+extra=(HOME="$QUOTED" PKR_VAR_k8s_version=v1.37.1+rke2r1)
+run add alpha
+printf 'PROXMOX_VE_ENDPOINT=https://alpha.example.com:8006\nPROXMOX_NODE=alpha\nSEED_TEMPLATE_VM_ID=300\n' \
+  >"$QUOTED/.kube-compute/kube-images/alpha/server.env"
+healthy alpha.example.com
+api alpha.example.com config-300 200 '{"data":{"template":1}}'
+run login alpha
+expect "quote in HOME: login works" test "$code" -eq 0
+expect "quote in HOME: login leaves no folder" test -z "$(find "$QUOTED/.kube-compute" -name 'login.*')"
+run build alpha
+expect "quote in HOME: build works" test "$code" -eq 0
+expect "quote in HOME: the var file is removed" test ! -e "$QUOTED/.kube-compute/kube-images/alpha/build.pkrvars.hcl"
+extra=()
+
+# A trace (bash -x) must not show the token.
+out="$(hostile_env bash -x "$IMAGE" check beta 2>&1)" || true
+expect "bash -x: runs the check" mentions "Checking server 'beta'"
+expect "bash -x: shows no token" not_mentions "secret-beta"
+
+# Each printed command works as it is, in the workspace root.
+mv "$BETA/token" "$WORK/token"
+run check beta
+printed="$(sed -n 's/^PROBLEM: There is no login token. Run: //p' <<<"$out")"
+(cd "$REPO" && hostile_env bash -c "$printed") >/dev/null 2>&1 || true
+expect "the printed login command runs from the workspace root" test -s "$BETA/token"
+expect "every printed command has the path of the script" test -z "$(grep -F 'image.sh' "$WORK/all-output.log" |
+  sed 's#bash kube-node/packer/proxmox/image\.sh##g' | grep -F 'image.sh' || true)"
+for file in kube-node/packer/proxmox/image.sh kube-node/tests/image.sh; do
+  expect "$file is executable" test -x "$ROOT/$file"
+done
+
+# --- the server block of the README, run twice against stand-ins
+mkdir "$WORK/pve-bin" "$WORK/pve"
+cat >"$WORK/pve-bin/id" <<'EOF'
+#!/usr/bin/env bash
+[ -f "$WORK/pve/user" ]
+EOF
+cat >"$WORK/pve-bin/useradd" <<'EOF'
+#!/usr/bin/env bash
+touch "$WORK/pve/user"
+echo useradd >>"$WORK/pve/calls"
+EOF
+cat >"$WORK/pve-bin/getent" <<'EOF'
+#!/usr/bin/env bash
+echo "tofu:x:1:1::$WORK/pve/home:/bin/bash"
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$WORK/pve-bin/chown"
+cat >"$WORK/pve-bin/pveum" <<'EOF'
+#!/usr/bin/env bash
+echo "pveum $*" >>"$WORK/pve/calls"
+case "$1 $2" in
+  "user list") [ ! -f "$WORK/pve/pveuser" ] || echo '[{"userid":"tofu@pam"}]' ;;
+  "user add") touch "$WORK/pve/pveuser" ;;
+  "role list") [ ! -f "$WORK/pve/role" ] || echo '[{"roleid":"KubeCompute"}]' ;;
+  "role add") touch "$WORK/pve/role" ;;
+esac
+EOF
+cat >"$WORK/pve-bin/pvesh" <<'EOF'
+#!/usr/bin/env bash
+name="${2#/storage/}"
+printf '{"content":"%s","path":"%s"}\n' "$(cat "$WORK/pve/content-$name")" "$WORK/pve/store-$name"
+EOF
+cat >"$WORK/pve-bin/pvesm" <<'EOF'
+#!/usr/bin/env bash
+echo "$4" >"$WORK/pve/content-$2"
+EOF
+chmod +x "$WORK"/pve-bin/*
+echo 'iso,vztmpl,backup' >"$WORK/pve/content-local"
+echo 'images,rootdir' >"$WORK/pve/content-local-lvm"
+sed -n "/^TOFU_KEY=/,/^BLOCK$/p" "$ROOT/kube-node/packer/proxmox/README.md" |
+  sed 's/^TOFU_KEY=.*/TOFU_KEY="ssh-ed25519 AAAAmadeup test" \\/' >"$WORK/server-block.sh"
+for turn in first second; do
+  out="$(PATH="$WORK/pve-bin:$REAL_PATH" bash "$WORK/server-block.sh" 2>&1)" && code=0 || code=$?
+  expect "server block, $turn run: exits 0" test "$code" -eq 0
+done
+expect "server block: one user" test "$(grep -cx useradd "$WORK/pve/calls")" -eq 1
+expect "server block: one key line" test "$(grep -c AAAAmadeup "$WORK/pve/home/.ssh/authorized_keys")" -eq 1
+expect "server block: adds the role once" test "$(grep -c '^pveum role add' "$WORK/pve/calls")" -eq 1
+expect "server block: then modifies it" grep -q '^pveum role modify KubeCompute' "$WORK/pve/calls"
+expect "server block: grants the role" grep -q '^pveum acl modify / --users tofu@pam --roles KubeCompute' "$WORK/pve/calls"
+expect "server block: keeps the content types" test "$(cat "$WORK/pve/content-local")" = backup,import,iso,snippets,vztmpl
+expect "server block: keeps images on the disk storage" test "$(cat "$WORK/pve/content-local-lvm")" = images,rootdir
+expect "server block: makes the snippets folder with a file" test -f "$WORK/pve/store-local/snippets/.keep"
+expect "image.sh asks for the rights that the block grants" test \
+  "$(sed -n '/^PRIVILEGES="/,/"$/p' "$IMAGE" | sed 's/^PRIVILEGES=//' | tr -d '"\\' | xargs -n1 | sort)" = \
+  "$(xargs -n1 <<<"$ALL_PRIVILEGES" | sort)"
 
 # --- what no run may do
 expect "no call ever shows the default login" test -z "$(cat "$WORK/all-calls.log" "$WORK/all-env.log" | grep -i elsewhere || true)"
@@ -573,7 +817,7 @@ if REAL_TOFU="$(PATH="$REAL_PATH" command -v tofu)"; then
   expect "real tofu: a plain state is read" test "$code" -eq 0
   extra+=("TF_ENCRYPTION=$encryption")
   run check alpha
-  expect "real tofu: a plain state with TF_ENCRYPTION fails" mentions "is not encrypted, but TF_ENCRYPTION is set"
+  expect "real tofu: a plain state with TF_ENCRYPTION fails" mentions "unencrypted payload"
   rm "$WORK/real/terraform.tfstate"
   (cd "$WORK/real" && PATH="$REAL_PATH" TF_ENCRYPTION="$encryption" tofu apply -input=false -auto-approve) >/dev/null
   cp "$WORK/real/terraform.tfstate" "$state"
