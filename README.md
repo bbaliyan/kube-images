@@ -57,6 +57,12 @@ The node image has a Proxmox build and an AWS build. See `kube-node/packer/proxm
 There is no Azure build. The cluster autoscaler and Cluster API are not
 part of the image either.
 
+## Build for any Proxmox server
+
+To build for a server, or for more than one, follow
+[Build for a server](kube-node/packer/proxmox/README.md#build-for-a-server).
+It needs no `~/.kube-compute/proxmox` and no file in the checkout.
+
 ## Proxmox credentials
 
 The devcontainer sources `PROXMOX_VE_ENDPOINT`/`PROXMOX_VE_API_TOKEN` from

@@ -3,6 +3,72 @@
 Bakes an RKE2 node image as a Proxmox VM template, cloned from a one-time seed
 AlmaLinux 10 template.
 
+## Build for a server
+
+Use this for any Proxmox server, and for more than one. Each server has its own
+folder outside Git, `~/.kube-compute/kube-images/<server>/`. It holds the
+settings, the login token, the seed state and the build inputs of that server
+only. The folder does not use the default login in `~/.kube-compute/proxmox`.
+
+### What the server must have first
+
+- The user `tofu@pam` and the role `KubeCompute` for its API token. Make them
+  once, as the kube-compute docs describe.
+- The root password, for the login.
+- A storage that allows `images`, for the seed disk.
+- A storage that allows `import` and `snippets`, for the OS image.
+- A network bridge with DHCP, normally `vmbr0`. The dev container must reach
+  the address that a VM gets on it.
+- SSH access for the user `tofu` with the public key of
+  `~/.ssh/id_ed25519_tofu`. This is only needed to make the seed.
+
+Your computer needs the key pair `~/.ssh/id_ed25519_kube_cluster` and
+`id_ed25519_kube_cluster.pub`.
+
+### Steps
+
+Each step has a VS Code task, under "Tasks: Run Task", and a command. Below,
+`image.sh` means `bash kube-node/packer/proxmox/image.sh`.
+
+1. Open this repository in VS Code and run "Dev Containers: Reopen in
+   Container".
+2. Add the server. Task "Node image: Add Server", or
+   `image.sh add lab`. The name has only `a-z`,
+   `0-9` and `-`.
+3. Edit `~/.kube-compute/kube-images/lab/server.env`. Replace each
+   `CHANGE_ME`. To use a seed template that the server already has, set
+   `SEED_TEMPLATE_VM_ID`.
+4. Log in. Task "Node image: Log In", or `image.sh login lab`. Type the root
+   password of the server. The token is valid for 8 hours.
+5. Check. Task "Node image: Check Server", or `image.sh check lab`. It changes
+   nothing on the server. Fix each `PROBLEM` line and check again. A
+   `NOT CHECKED` line means that the token may not read that item.
+6. Build. Task "Node image: Build", or
+   `PKR_VAR_k8s_version=v1.37.1+rke2r1 image.sh build lab`. Without the
+   variable, the command asks for the version. See
+   [RKE2 version](#rke2-version). The first build shows the plan for the seed
+   template. Type `yes` to make it. Later builds use the same seed.
+7. Use the number after `Template VM ID:` as `proxmox_template_vm_id` in
+   kube-compute.
+
+You can leave out the server name when there is only one server. With more
+than one, the command offers a choice.
+
+A login replaces the API token on the server. A token for the same server that
+is saved somewhere else, such as `~/.kube-compute/proxmox`, stops working.
+
+Keep the server folder. It holds the seed state. If you set `TF_ENCRYPTION`,
+use the same value for each build of that server. The build writes the token to
+a Packer var file in the folder, and removes the file when it ends.
+
+`PKR_VAR_trusted_ca_path`, `PKR_VAR_extra_playbook_path` and `PKR_VAR_cpu_type`
+work here too. A `proxmox.auto.pkrvars.hcl` file in the checkout has no effect
+on the server, the seed, the bridge or these three values.
+
+## By hand, for one server
+
+The rest of this page builds for the server in `~/.kube-compute/proxmox`.
+
 ## One-time setup: create the seed template
 
 kube-images clones from an existing AlmaLinux 10 Proxmox template rather than

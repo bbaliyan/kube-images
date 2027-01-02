@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # post-create.sh — runs once when the devcontainer is first created.
-# Installs the org root CA into the system trust store.
+# Installs the org root CA into the system trust store, when there is one.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORG_CA_SRC="${SCRIPT_DIR}/org-root-ca.pem"
 
-echo "==> Installing org root CA..."
-
 if [[ ! -f "${ORG_CA_SRC}" ]]; then
-  echo "ERROR: org-root-ca.pem not found at ${ORG_CA_SRC}"
-  echo "       Add the org root CA PEM file before building the container."
-  exit 1
+  echo "==> No org-root-ca.pem. No company root CA to install."
+  exit 0
 fi
+
+echo "==> Installing org root CA..."
 
 CA_SUBJECT="$(openssl x509 -noout -subject -in "${ORG_CA_SRC}" | sed 's/subject=//')"
 CA_ISSUER="$(openssl x509 -noout -issuer  -in "${ORG_CA_SRC}" | sed 's/issuer=//')"
